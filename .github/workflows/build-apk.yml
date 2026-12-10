@@ -20,18 +20,15 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Instalar SDK/NDK/CMake
         run: |
-          sdkmanager --install \
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0" \
             "ndk;26.1.10909125" \
             "cmake;3.22.1"
-          yes | sdkmanager --licenses > /dev/null || true
 
       - name: Gradle 8.10
         uses: gradle/actions/setup-gradle@v4
