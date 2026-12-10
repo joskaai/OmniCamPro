@@ -76,3 +76,8 @@ dependencies {
     implementation(libs.tensorflow.lite.support)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }
+
+configurations.all {
+    exclude(group = "org.tensorflow", module = "tensorflow-lite-api")
+    exclude(group = "org.tensorflow", module = "tensorflow-lite")
+}
