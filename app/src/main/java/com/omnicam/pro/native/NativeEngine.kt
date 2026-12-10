@@ -1,7 +1,8 @@
 package com.omnicam.pro.native
 
 import android.content.Context
-import org.tensorflow.lite.Interpreter
+import org.tensorflow.lite.InterpreterApi
+import org.tensorflow.lite.InterpreterApi.Options.TfLiteRuntime
 import org.tensorflow.lite.nnapi.NnApiDelegate
 import java.io.File
 import java.io.FileOutputStream
@@ -19,8 +20,8 @@ class NativeEngine(private val context: Context? = null) {
     var available: Boolean = false
         private set
 
-    private var denoiseInterpreter: Interpreter? = null
-    private var superResInterpreter: Interpreter? = null
+    private var denoiseInterpreter: InterpreterApi? = null
+    private var superResInterpreter: InterpreterApi? = null
     private var nnApiDelegate: NnApiDelegate? = null
     var activeDelegate: String = "CPU"
         private set
@@ -77,16 +78,17 @@ class NativeEngine(private val context: Context? = null) {
         null
     }
 
-    private fun interpreterFor(assetName: String): Interpreter? {
+    private fun interpreterFor(assetName: String): InterpreterApi? {
         val model = loadModel(assetName) ?: return null
         return try {
             val delegate = nnApiDelegate ?: createNnApiDelegate().also { nnApiDelegate = it }
-            val opts = Interpreter.Options().apply {
+            val opts = InterpreterApi.Options().apply {
+                setRuntime(TfLiteRuntime.PREFER_SYSTEM_OVER_APPLICATION)
                 setNumThreads(Runtime.getRuntime().availableProcessors().coerceAtLeast(2))
                 delegate?.let { addDelegate(it) }
                 setUseXNNPACK(true)
             }
-            Interpreter(model, opts).also {
+            InterpreterApi.create(model, opts).also {
                 activeDelegate = if (delegate != null) "NNAPI" else "XNNPACK/CPU"
             }
         } catch (e: Exception) {
@@ -151,7 +153,7 @@ class NativeEngine(private val context: Context? = null) {
         return runImageModel(interp, imagePath)
     }
 
-    private fun runImageModel(interp: Interpreter, imagePath: String): Boolean {
+    private fun runImageModel(interp: InterpreterApi, imagePath: String): Boolean {
         return try {
             val inputShape = interp.getInputTensor(0).shape()
             val inH = inputShape[1]
