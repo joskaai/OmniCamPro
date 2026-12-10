@@ -1,0 +1,36 @@
+#version 450
+// Mapeo de tonos HDR local (Vulkan Compute) para el perfil Log simulado y
+// la compresión de luces tras la fusión MFSR.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D hdrIn;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D ldrOut;
+
+layout(push_constant) uniform Params {
+    float exposure;
+    float whitePoint;
+    int   logProfile;  // 1 = curva Log-C plana
+    int   width;
+    int   height;
+} p;
+
+vec3 reinhardLocal(vec3 c) {
+    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float lw = l * p.exposure / p.whitePoint;
+    float ld = lw / (1.0 + lw);
+    return c * (ld / max(l, 1e-5));
+}
+
+vec3 logC(vec3 c) {
+    // Aproximación ARRI Log-C EI800 sobre lineal.
+    vec3 x = max(c, vec3(0.0));
+    return 0.5 * log2(x * 5.555556 + 0.052272) + 0.391007;
+}
+
+void main() {
+    ivec2 pxy = ivec2(gl_GlobalInvocationID.xy);
+    if (pxy.x >= p.width || pxy.y >= p.height) return;
+    vec3 hdr = imageLoad(hdrIn, pxy).rgb;
+    vec3 mapped = (p.logProfile == 1) ? logC(hdr) : pow(reinhardLocal(hdr), vec3(1.0 / 2.2));
+    imageStore(ldrOut, pxy, vec4(clamp(mapped, 0.0, 1.0), 1.0));
+}

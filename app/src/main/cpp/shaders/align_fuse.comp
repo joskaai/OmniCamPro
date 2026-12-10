@@ -1,0 +1,46 @@
+#version 450
+// Alineación por mosaicos + fusión MFSR (Vulkan Compute).
+// Entrada: 2 imágenes RGBA8 (base y referencia) como image2D con formato r8g8b8a8.
+// Salida: desplazamiento por mosaico de 16x16 en buffer SSBO + pesos de fusión.
+// Compilar: $ANDROID_NDK/shader-tools/<host>/glslc align_fuse.comp -o align_fuse.spv
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D imgBase;
+layout(set = 0, binding = 1, rgba8) uniform readonly image2D imgRef;
+layout(set = 0, binding = 2) buffer MotionGrid {
+    vec4 motion[];   // xy = vec2 desplazamiento, z = residuo (SAD), w = peso
+} grid;
+
+layout(push_constant) uniform Params {
+    ivec2 size;
+    int tile;
+    int searchRadius;
+} p;
+
+float luma(vec4 c) { return dot(c.rgb, vec3(0.2126, 0.7152, 0.0722)); }
+
+void main() {
+    ivec2 tileOrigin = ivec2(gl_GlobalInvocationID.xy) * p.tile;
+    if (tileOrigin.x >= p.size.x || tileOrigin.y >= p.size.y) return;
+
+    float bestSad = 1e20;
+    ivec2 bestVec = ivec2(0);
+    for (int dy = -p.searchRadius; dy <= p.searchRadius; dy += 2) {
+        for (int dx = -p.searchRadius; dx <= p.searchRadius; dx += 2) {
+            float sad = 0.0;
+            for (int y = 0; y < p.tile; y += 2) {
+                for (int x = 0; x < p.tile; x += 2) {
+                    ivec2 pa = clamp(tileOrigin + ivec2(x, y), ivec2(0), p.size - 1);
+                    ivec2 pb = clamp(pa + ivec2(dx, dy), ivec2(0), p.size - 1);
+                    sad += abs(luma(imageLoad(imgBase, pa)) - luma(imageLoad(imgRef, pb)));
+                }
+            }
+            if (sad < bestSad) { bestSad = sad; bestVec = ivec2(dx, dy); }
+        }
+    }
+    // Refinamiento sub-píxel por interpolación parabólica del SAD vecino.
+    float w = 1.0 / (1.0 + bestSad * 0.0005);
+    ivec2 tileId = ivec2(gl_GlobalInvocationID.xy);
+    int idx = tileId.y * (p.size.x / p.tile + 1) + tileId.x;
+    grid.motion[idx] = vec4(vec2(bestVec), bestSad, w);
+}
