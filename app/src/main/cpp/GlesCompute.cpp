@@ -39,7 +39,10 @@ void main() {
                     sad += abs(float(imageLoad(uBase, pa).r) - float(imageLoad(uRef, pb).r));
                 }
             }
-            if (sad < best) { best = sad; bestv = ivec2(dx, dy); }
+            if (sad < best) {
+                best = sad;
+                bestv = ivec2(dx, dy);
+            }
         }
     }
     int tilesX = (uSize.x + uTile - 1) / uTile;
@@ -62,7 +65,7 @@ void main() {
     int tilesX = (uSize.x + uTile - 1) / uTile;
     int idx = (p.y / uTile) * tilesX + (p.x / uTile);
     vec4 m = motion[idx];
-    if (m.z > 16.0 * 16.0 * 20.0) return;  // mosaico con movimiento: descartado
+    if (m.z > 16.0 * 16.0 * 20.0) return;
     ivec2 q = clamp(p + ivec2(m.xy), ivec2(0), uSize - 1);
     float v = float(imageLoad(uFrame, q).r) / 255.0;
     imageStore(uAccum, p, vec4(v * uFrameWeight));
@@ -133,14 +136,19 @@ struct EglContext {
         display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
         if (display == EGL_NO_DISPLAY) return false;
         if (!eglInitialize(display, nullptr, nullptr)) return false;
+
         const EGLint cfgAttrs[] = {
             EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
             EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
-            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+            EGL_RED_SIZE, 8,
+            EGL_GREEN_SIZE, 8,
+            EGL_BLUE_SIZE, 8,
             EGL_NONE
         };
-        EGLConfig config; EGLint n = 0;
+        EGLConfig config;
+        EGLint n = 0;
         if (!eglChooseConfig(display, cfgAttrs, &config, 1, &n) || n < 1) return false;
+
         const EGLint ctxAttrs[] = {
             EGL_CONTEXT_CLIENT_VERSION, 3,
             EGL_CONTEXT_MINOR_VERSION, 1,
@@ -148,9 +156,11 @@ struct EglContext {
         };
         context = eglCreateContext(display, config, EGL_NO_CONTEXT, ctxAttrs);
         if (context == EGL_NO_CONTEXT) return false;
+
         const EGLint pbAttrs[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
         surface = eglCreatePbufferSurface(display, config, pbAttrs);
         if (surface == EGL_NO_SURFACE) return false;
+
         if (!eglMakeCurrent(display, surface, surface, context)) return false;
         valid = true;
         return true;
@@ -163,7 +173,9 @@ struct EglContext {
             if (surface != EGL_NO_SURFACE) eglDestroySurface(display, surface);
             eglTerminate(display);
         }
-        display = EGL_NO_DISPLAY; context = EGL_NO_CONTEXT; surface = EGL_NO_SURFACE;
+        display = EGL_NO_DISPLAY;
+        context = EGL_NO_CONTEXT;
+        surface = EGL_NO_SURFACE;
         valid = false;
     }
 };
@@ -180,7 +192,7 @@ GLuint makeTextureR8(int w, int h, const uint8_t* data) {
     return tex;
 }
 
-}  // namespace
+} // namespace
 
 GLESFuseResult gles_align_and_fuse(const std::vector<FrameView>& frames, int sharpestIndex) {
     GLESFuseResult out;
@@ -188,7 +200,10 @@ GLESFuseResult gles_align_and_fuse(const std::vector<FrameView>& frames, int sha
     auto t0 = std::chrono::steady_clock::now();
 
     EglContext egl;
-    if (!egl.create()) { LOGE("Sin contexto EGL/GLES 3.1"); return out; }
+    if (!egl.create()) {
+        LOGE("Sin contexto EGL/GLES 3.1");
+        return out;
+    }
 
     const int w = frames[0].width, h = frames[0].height;
     const int tile = 16;
@@ -200,7 +215,9 @@ GLESFuseResult gles_align_and_fuse(const std::vector<FrameView>& frames, int sha
     GLuint pAccum = program(kAccumSrc);
     GLuint pResolve = program(kResolveSrc);
     if (!pAlign || !pAccum || !pResolve) {
-        glDeleteProgram(pAlign); glDeleteProgram(pAccum); glDeleteProgram(pResolve);
+        glDeleteProgram(pAlign);
+        glDeleteProgram(pAccum);
+        glDeleteProgram(pResolve);
         egl.destroy();
         return out;
     }
@@ -208,16 +225,17 @@ GLESFuseResult gles_align_and_fuse(const std::vector<FrameView>& frames, int sha
     GLuint motionBuf = 0;
     glGenBuffers(1, &motionBuf);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, motionBuf);
-    glBufferData(GL_SHADER_STORAGE_BUFFER,
-                 (GLsizeiptr)(tileCount * sizeof(float) * 4), nullptr, GL_DYNAMIC_COPY);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)(tileCount * sizeof(float) * 4), nullptr, GL_DYNAMIC_COPY);
 
     GLuint texAccum = 0, texWeight = 0, texOut = 0;
     glGenTextures(1, &texAccum);
     glBindTexture(GL_TEXTURE_2D, texAccum);
     glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, w, h);
+
     glGenTextures(1, &texWeight);
     glBindTexture(GL_TEXTURE_2D, texWeight);
     glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, w, h);
+
     glGenTextures(1, &texOut);
     glBindTexture(GL_TEXTURE_2D, texOut);
     glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
@@ -228,7 +246,6 @@ GLESFuseResult gles_align_and_fuse(const std::vector<FrameView>& frames, int sha
     glBindTexture(GL_TEXTURE_2D, texWeight);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED, GL_FLOAT, zero.data());
 
-    // Textura base y referencia para la estimación de movimiento.
     GLuint texBase = makeTextureR8(w, h, frames[sharpestIndex].data);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, motionBuf);
 
@@ -250,14 +267,14 @@ GLESFuseResult gles_align_and_fuse(const std::vector<FrameView>& frames, int sha
         // 2) Acumulación alineada con peso (base pesa x2)
         glUseProgram(pAccum);
         glBindImageTexture(0, texRef, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R8);
-        glBindImageTexture(1, texAccum, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
-        glBindImageTexture(2, texWeight, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+        glBindImageTexture(1, texAccum, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
+        glBindImageTexture(2, texWeight, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
         glUniform2i(glGetUniformLocation(pAccum, "uSize"), w, h);
         glUniform1i(glGetUniformLocation(pAccum, "uTile"), tile);
-        glUniform1f(glGetUniformLocation(pAccum, "uFrameWeight"),
-                    (int)i == sharpestIndex ? 2.f : 1.f);
+        glUniform1f(glGetUniformLocation(pAccum, "uFrameWeight"), (int)i == sharpestIndex ? 2.f : 1.f);
         glDispatchCompute((GLuint)((w + 7) / 8), (GLuint)((h + 7) / 8), 1);
         glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+
         glDeleteTextures(1, &texRef);
         fused++;
     }
@@ -269,21 +286,26 @@ GLESFuseResult gles_align_and_fuse(const std::vector<FrameView>& frames, int sha
     glBindImageTexture(2, texOut, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
     glUniform2i(glGetUniformLocation(pResolve, "uSize"), w, h);
     glDispatchCompute((GLuint)((w + 7) / 8), (GLuint)((h + 7) / 8), 1);
-    glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+    glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
 
     out.rgba.assign((size_t)w * h * 4, 0);
-    glBindTexture(GL_TEXTURE_2D, texOut);
+    GLuint readFbo = 0;
+    glGenFramebuffers(1, &readFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, readFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texOut, 0);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, out.rgba.data());
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out.rgba.data());
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &readFbo);
 
     GLenum err = glGetError();
     if (err != GL_NO_ERROR) {
         LOGE("GL error 0x%x", err);
         out.rgba.clear();
     } else {
-        out.width = w; out.height = h;
+        out.width = w;
+        out.height = h;
         out.framesFused = fused;
-        
     }
 
     glDeleteTextures(1, &texBase);
@@ -291,7 +313,9 @@ GLESFuseResult gles_align_and_fuse(const std::vector<FrameView>& frames, int sha
     glDeleteTextures(1, &texWeight);
     glDeleteTextures(1, &texOut);
     glDeleteBuffers(1, &motionBuf);
-    glDeleteProgram(pAlign); glDeleteProgram(pAccum); glDeleteProgram(pResolve);
+    glDeleteProgram(pAlign);
+    glDeleteProgram(pAccum);
+    glDeleteProgram(pResolve);
     egl.destroy();
 
     auto t1 = std::chrono::steady_clock::now();
@@ -300,4 +324,4 @@ GLESFuseResult gles_align_and_fuse(const std::vector<FrameView>& frames, int sha
     return out;
 }
 
-}  // namespace omnicam
+} // namespace omnicam
