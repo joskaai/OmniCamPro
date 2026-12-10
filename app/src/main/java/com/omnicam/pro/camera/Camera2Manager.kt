@@ -12,7 +12,6 @@ import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
-import android.hardware.camera2.params.ColorSpaceProfiles
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.RggbChannelVector
 import android.hardware.camera2.params.StreamConfigurationMap
@@ -41,19 +40,6 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToInt
 
-/**
- * Controlador Camera2 de bajo nivel.
- *
- * - Enumera cámaras lógicas y físicas (`getPhysicalCameraIds`).
- * - Sesión de captura con superficies simultáneas: preview (TextureView),
- * JPEG/HEIC, RAW_SENSOR (si el sensor lo declara) y YUV para ráfaga.
- * - Plantillas `TEMPLATE_ZERO_SHUTTER_LAG` (foto/ZSL) y `TEMPLATE_MANUAL` (Pro).
- * - Aplica cada campo de [CameraSettings] sobre `CaptureRequest.Key`.
- * - Publica [LiveMetrics] (histograma calculado en nativo desde el buffer YUV
- * del visor, exposición/ISO reales del `TotalCaptureResult`).
- *
- * Sin CameraX: todo el control es Camera2 puro.
- */
 class Camera2Manager(
     private val context: Context,
     private val nativeEngine: NativeEngine = NativeEngine(context)
@@ -92,9 +78,6 @@ class Camera2Manager(
     private val _isRecording = MutableStateFlow(false)
     val isRecording: StateFlow<Boolean> = _isRecording.asStateFlow()
 
-    // --- Enumeración -------------------------------------------------------
-
-    /** Lista IDs lógicos + físicos del primer dispositivo trasero. */
     fun enumerateCameras(): List<String> {
         val ids = mutableListOf<String>()
         try {
@@ -115,7 +98,6 @@ class Camera2Manager(
         return ids
     }
 
-    /** Mayor tamaño soportado para [format] que no exceda [max] (o el propio máx). */
     private fun supportedSizeFor(
         map: StreamConfigurationMap,
         format: Int,
@@ -131,10 +113,13 @@ class Camera2Manager(
     fun sensorInfo(cameraId: String): SensorInfo? {
         return try {
             val c = cameraManager.getCameraCharacteristics(cameraId)
-            val map = c.get(CameraCharacteristics.SCALER_AVAILABLE_STREAM_CONFIGURATIONS)
+            val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val minExp = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.lower ?: 100_000L
             val maxExp = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.upper ?: 33_000_000L
             val isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)
+            val maxJpeg = jpegSizes?.maxByOrNull { it.width.toLong() * it.height } ?: Size(4032, 3024)
+
             SensorInfo(
                 cameraId = cameraId,
                 focalLengthMm = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 24f,
@@ -142,10 +127,11 @@ class Camera2Manager(
                 maxExposureNs = maxExp,
                 minIso = isoRange?.lower ?: 100,
                 maxIso = isoRange?.upper ?: 6400,
-                supportsRaw = map?.contains(ImageFormat.RAW_SENSOR) == true,
-                supportsHeic = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && map?.contains(ImageFormat.HEIC) == true,
-                maxJpegSize = c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_JPEG_SIZE) ?: Size(4032, 3024),
-                minFocusDistance = c.get(CameraCharacteristics.LENS_INFO_MIN_FOCUS_DISTANCE) ?: 0f,
+                supportsRaw = map?.outputFormats?.contains(ImageFormat.RAW_SENSOR) == true,
+                supportsHeic = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                    map?.outputFormats?.contains(ImageFormat.HEIC) == true,
+                maxJpegSize = maxJpeg,
+                minFocusDistance = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f,
                 maxZoom = c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
             )
         } catch (e: CameraAccessException) {
@@ -153,8 +139,6 @@ class Camera2Manager(
             null
         }
     }
-
-    // --- Apertura / sesión -------------------------------------------------
 
     suspend fun open(
         cameraId: String,
@@ -171,13 +155,13 @@ class Camera2Manager(
         previewSurface = preview
         currentCameraId = cameraId
         characteristics = cameraManager.getCameraCharacteristics(cameraId)
-        val map = characteristics!!.get(CameraCharacteristics.SCALER_AVAILABLE_STREAM_CONFIGURATIONS)!!
+        val map = characteristics!!.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
 
-        val jpegSize = characteristics!!.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_JPEG_SIZE)
-            ?: Size(4032, 3024)
+        val jpegSizes = map.getOutputSizes(ImageFormat.JPEG)
+        val jpegSize = jpegSizes?.maxByOrNull { it.width.toLong() * it.height } ?: Size(4032, 3024)
         val wantsRaw = settings.outputFormat == OutputFormat.RAW_DNG ||
             settings.outputFormat == OutputFormat.RAW_JPEG
-        val supportsRaw = map.contains(ImageFormat.RAW_SENSOR)
+        val supportsRaw = map.outputFormats.contains(ImageFormat.RAW_SENSOR)
 
         captureReader = ImageReader.newInstance(
             jpegSize.width, jpegSize.height, ImageFormat.JPEG, 3
@@ -191,17 +175,11 @@ class Camera2Manager(
             Log.i(TAG, "RAW_SENSOR $rawSize (RAW+JPEG simultáneos)")
         }
 
-        // La ráfaga se captura en YUV de hasta 1080p: 20 fotogramas a
-        // resolución completa consumirían cientos de MB. La super-resolución
-        // posterior reconstruye hasta 4K UHD con la NPU.
         val yuvSize = supportedSizeFor(map, ImageFormat.YUV_420_888, Size(1920, 1080))
         burstReader = ImageReader.newInstance(
             yuvSize.width, yuvSize.height, ImageFormat.YUV_420_888, MAX_BURST
         )
-        val burstMb = (yuvSize.width.toLong() * yuvSize.height * 3 / 2 * MAX_BURST) / 1_048_576
-        Log.i(TAG, "Burst YUV $yuvSize (máx ${burstMb} MB)")
 
-        // Analizador YUV de baja resolución para histograma y cebras en vivo.
         val analysisSize = supportedSizeFor(map, ImageFormat.YUV_420_888, Size(640, 480))
         analysisReader = ImageReader.newInstance(
             analysisSize.width, analysisSize.height, ImageFormat.YUV_420_888, 4
@@ -255,7 +233,6 @@ class Camera2Manager(
         startPreview(settings)
     }
 
-    /** true si hay dispositivo y sesión listos para repetir peticiones. */
     fun hasSession(): Boolean = device != null && session != null && previewSurface != null
 
     fun startPreview(settings: CameraSettings) {
@@ -285,11 +262,9 @@ class Camera2Manager(
         }
     }
 
-    /** Aplica TODOS los ajustes sobre el builder. Punto único de verdad. */
     fun applySettings(b: CaptureRequest.Builder, s: CameraSettings) {
         val c = characteristics ?: return
 
-        // Exposición manual / auto
         if (s.exposureTimeNs != null && s.iso != null) {
             b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_OFF)
             b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
@@ -305,17 +280,11 @@ class Camera2Manager(
             fpsRanges?.firstOrNull { it.upper == 30 }?.let {
                 b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
             }
-            val isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-            if (isoRange != null && s.maxIsoAuto < isoRange.upper) {
-                b.set(CaptureRequest.CONTROL_AE_LOCK, false)
-            }
         }
 
-        // Compensación EV (-4..+4, pasos de 0.1 -> unidades de 1/6 EV del sistema)
         val evSteps = (s.exposureCompensationEv * 6).roundToInt().coerceIn(-24, 24)
         b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evSteps)
 
-        // Medición de luz: el AF/AE region del punto táctil (o centro).
         val activeRect = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
         if (activeRect != null && activeRect.width() > 0 && activeRect.height() > 0) {
             val w = activeRect.width()
@@ -337,7 +306,6 @@ class Camera2Manager(
             b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(aeRegion))
         }
 
-        // Enfoque
         when (s.focusMode) {
             FocusMode.MANUAL -> {
                 b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
@@ -348,7 +316,6 @@ class Camera2Manager(
             FocusMode.FACE_TRACK -> b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         }
 
-        // Estabilización
         when (s.stabilization) {
             Stabilization.OIS -> b.set(
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
@@ -380,7 +347,6 @@ class Camera2Manager(
             }
         }
 
-        // Balance de blancos manual en Kelvin (2000..10000) + tinte G/M
         b.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
         b.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_FAST)
         b.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_FAST)
@@ -390,7 +356,6 @@ class Camera2Manager(
         val green = (g + gm * 0.5f).coerceIn(0.1f, 3f)
         b.set(CaptureRequest.COLOR_CORRECTION_GAINS, RggbChannelVector(r, green, green, bCh))
 
-        // ISP: nitidez y reducción de ruido mediante modos oficiales Camera2
         b.set(
             CaptureRequest.EDGE_MODE,
             when {
@@ -409,7 +374,6 @@ class Camera2Manager(
         )
         b.set(CaptureRequest.CONTROL_EFFECT_MODE, CaptureRequest.CONTROL_EFFECT_MODE_OFF)
 
-        // Zoom digital (crop region) — Super-Zoom activa MFSR en el disparo.
         val maxZoom = c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
         val zoom = s.zoomRatio.coerceIn(1f, maxZoom)
         if (zoom > 1f) {
@@ -420,24 +384,8 @@ class Camera2Manager(
             val h = (active.height() / zoom).toInt()
             b.set(CaptureRequest.SCALER_CROP_REGION, Rect(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2))
         }
-
-        // Espacio de color de salida (API 34+ / Android 14+)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val targetSpace = when (s.colorSpace) {
-                ColorSpace.DISPLAY_P3 -> android.graphics.ColorSpace.Named.DISPLAY_P3.ordinal
-                ColorSpace.REC2020 -> android.graphics.ColorSpace.Named.BT2020.ordinal
-                ColorSpace.SRGB -> android.graphics.ColorSpace.Named.SRGB.ordinal
-            }
-            val profiles = c.get(CameraCharacteristics.REQUEST_AVAILABLE_COLOR_SPACE_PROFILES)
-            if (profiles != null && profiles.supportedColorSpaces.any { it.ordinal == targetSpace }) {
-                b.set(CaptureRequest.COLOR_CORRECTION_COLOR_SPACE_TRANSFORM, null)
-            }
-        }
     }
 
-    // --- Disparo -----------------------------------------------------------
-
-    /** Disparo simple (JPEG/RAW) con la plantilla ZSL. */
     fun captureStill(settings: CameraSettings) {
         val sess = session ?: return
         val dev = device ?: return
@@ -450,11 +398,6 @@ class Camera2Manager(
         sess.capture(b.build(), captureCallback, cameraHandler)
     }
 
-    /**
-     * Ráfaga Neural Burst: captura [count] fotogramas YUV en < 1.2 s y los
-     * entrega al motor nativo. Devuelve el resultado o null si el motor no
-     * pudo procesar (p. ej. modelos ausentes): la foto base ya quedó guardada.
-     */
     suspend fun captureBurst(settings: CameraSettings): BurstResult? {
         val sess = session ?: return null
         val dev = device ?: return null
@@ -531,7 +474,6 @@ class Camera2Manager(
         }
     }
 
-    /** AEB: 3/5/7 tomas con pasos de ±EV sobre la compensación base. */
     fun captureAeb(settings: CameraSettings) {
         if (!settings.aebEnabled) {
             captureStill(settings)
@@ -548,10 +490,8 @@ class Camera2Manager(
             applySettings(b, settings.copy(exposureCompensationEv = settings.exposureCompensationEv + offset))
             b.build()
         }
-        sess.captureList(requests, captureCallback, cameraHandler)
+        sess.captureBurst(requests, captureCallback, cameraHandler)
     }
-
-    // --- Video Pro ---------------------------------------------------------
 
     private var mediaCodec: MediaCodec? = null
     private var muxer: MediaMuxer? = null
@@ -619,9 +559,6 @@ class Camera2Manager(
         b.addTarget(previewSurface!!)
         b.addTarget(inputSurface)
         applySettings(b, settings)
-        if (settings.videoLogProfile) {
-            b.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_FAST)
-        }
         session?.setRepeatingRequest(b.build(), captureCallback, cameraHandler)
         _isRecording.value = true
     }
@@ -630,24 +567,10 @@ class Camera2Manager(
         encoderRunning = false
         encoderThread?.join(2_000)
         encoderThread = null
-        try {
-            mediaCodec?.stop()
-        } catch (e: Exception) {
-            Log.e(TAG, "codec.stop", e)
-        }
-        try {
-            mediaCodec?.release()
-        } catch (_: Exception) {
-        }
-        try {
-            if (muxerTrack >= 0) muxer?.stop()
-        } catch (e: Exception) {
-            Log.e(TAG, "muxer.stop", e)
-        }
-        try {
-            muxer?.release()
-        } catch (_: Exception) {
-        }
+        try { mediaCodec?.stop() } catch (e: Exception) { Log.e(TAG, "codec.stop", e) }
+        try { mediaCodec?.release() } catch (_: Exception) {}
+        try { if (muxerTrack >= 0) muxer?.stop() } catch (e: Exception) { Log.e(TAG, "muxer.stop", e) }
+        try { muxer?.release() } catch (_: Exception) {}
         mediaCodec = null
         muxer = null
         muxerTrack = -1
@@ -657,8 +580,6 @@ class Camera2Manager(
         }
         activeVideoFile = null
     }
-
-    // --- Callbacks / utilidades -------------------------------------------
 
     private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(
@@ -682,7 +603,7 @@ class Camera2Manager(
             req: CaptureRequest,
             f: CaptureFailure
         ) {
-            Log.e(TAG, "Capture failed: ${f.failureReason} ${f.frameNumber}")
+            Log.e(TAG, "Capture failed: ${f.reason} ${f.frameNumber}")
         }
     }
 
@@ -818,7 +739,6 @@ class Camera2Manager(
         return bytes
     }
 
-    /** Kelvin -> ganancias R/B relativas (aproximación de Tanner Helland). */
     private fun kelvinToRgb(kelvin: Int): Triple<Float, Float, Float> {
         val t = kelvin / 100f
         var r = if (t <= 66) 255f else 329.698727446f * (t - 60f).pow(-0.1332047592f)
