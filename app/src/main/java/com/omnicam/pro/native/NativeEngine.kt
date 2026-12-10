@@ -13,10 +13,6 @@ import java.nio.channels.FileChannel
 /**
  * Puente JNI al motor nativo (C++20 / Vulkan / GLES compute) + inferencia
  * LiteRT acelerada por NNAPI (APU MediaTek).
- *
- * - [nativeProcessBurst]: alineación y fusión MFSR/HDR + escalado en C++.
- * - [denoise]/[superResolve]: Interpreter LiteRT real con delegado NNAPI,
- *   que en Dimensity enruta a la APU cuando el fabricante lo expone.
  */
 class NativeEngine(private val context: Context? = null) {
 
@@ -52,10 +48,6 @@ class NativeEngine(private val context: Context? = null) {
 
     // --- Modelos ----------------------------------------------------------
 
-    /**
-     * Carga un modelo desde assets. Devuelve null si el archivo no existe:
-     * el pipeline lo trata como "sin NPU disponible" y no bloquea la captura.
-     */
     private fun loadModel(assetName: String): MappedByteBuffer? {
         val ctx = context ?: return null
         return try {
@@ -70,8 +62,7 @@ class NativeEngine(private val context: Context? = null) {
                 FileChannel.MapMode.READ_ONLY, 0, dest.length()
             )
         } catch (e: Exception) {
-            android.util.Log.w("OmniCam/Inference",
-                "Modelo $assetName no disponible (${e.message}); se omite la etapa NPU")
+            android.util.Log.w("OmniCam/Inference", "Modelo $assetName no disponible (${e.message}); se omite la etapa NPU")
             null
         }
     }
@@ -120,35 +111,40 @@ class NativeEngine(private val context: Context? = null) {
     ): NativeBurstMetrics? {
         if (!available) return null
         val nativeMetrics = try {
-            nativeProcessBurst(frames, outputPath, denoiseModelPath, superResModelPath,
-                enableSuperRes, frameWidth, frameHeight, colorSpaceId, fStop, focusDepth)
+            nativeProcessBurst(
+                frames,
+                outputPath,
+                denoiseModelPath,
+                superResModelPath,
+                enableSuperRes,
+                frameWidth,
+                frameHeight,
+                colorSpaceId,
+                fStop,
+                focusDepth
+            )
         } catch (e: Exception) {
             android.util.Log.e("OmniCam/Native", "processBurst", e)
             null
         } ?: return null
 
-        // Etapa NPU real: si hay modelos, se ejecutan sobre la salida nativa.
         val npuStart = System.nanoTime()
         denoise(outputPath)
         if (enableSuperRes) superResolve(outputPath)
         val npuMs = (System.nanoTime() - npuStart) / 1_000_000
-
         return nativeMetrics.copy(
             npuMs = npuMs,
             totalMs = nativeMetrics.cpuMs + nativeMetrics.gpuMs + npuMs,
-            delegateUsed = if (activeDelegate == "CPU") nativeMetrics.delegateUsed
-            else activeDelegate
+            delegateUsed = if (activeDelegate == "CPU") nativeMetrics.delegateUsed else activeDelegate
         )
     }
 
-    /** Denoising con modelo .tflite (NHWC float32, mismo tamaño entrada/salida). */
     fun denoise(imagePath: String): Boolean {
         val interp = denoiseInterpreter ?: interpreterFor("denoise.tflite")
             ?.also { denoiseInterpreter = it } ?: return false
         return runImageModel(interp, imagePath)
     }
 
-    /** Super-resolución x4 (o x2) con modelo .tflite; salida hasta 4K UHD. */
     fun superResolve(imagePath: String): Boolean {
         val interp = superResInterpreter ?: interpreterFor("superres.tflite")
             ?.also { superResInterpreter = it } ?: return false
@@ -157,14 +153,15 @@ class NativeEngine(private val context: Context? = null) {
 
     private fun runImageModel(interp: Interpreter, imagePath: String): Boolean {
         return try {
-            val inputShape = interp.getInputTensor(0).shape()          // [1,H,W,3]
-            val inH = inputShape[1]; val inW = inputShape[2]
+            val inputShape = interp.getInputTensor(0).shape()
+            val inH = inputShape[1]
+            val inW = inputShape[2]
             val outShape = interp.getOutputTensor(0).shape()
-            val outH = outShape[1]; val outW = outShape[2]
+            val outH = outShape[1]
+            val outW = outShape[2]
 
             val src = android.graphics.BitmapFactory.decodeFile(imagePath) ?: return false
             val scaled = android.graphics.Bitmap.createScaledBitmap(src, inW, inH, true)
-
             val inBuf = ByteBuffer.allocateDirect(4 * inW * inH * 3)
                 .order(ByteOrder.nativeOrder())
             val pixels = IntArray(inW * inH)
@@ -213,32 +210,47 @@ class NativeEngine(private val context: Context? = null) {
                 FileOutputStream(dest).use { out -> input.copyTo(out) }
             }
             dest.absolutePath
-        } catch (_: Exception) { "" }
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     fun modelPath(name: String): String = assetModelPathIfExists(name)
 
     fun packRawMetadata(rawBuffer: ByteArray, width: Int, height: Int, dngPath: String): Boolean {
         if (!available) return false
-        return try { nativePackRawMetadata(rawBuffer, width, height, dngPath) }
-        catch (_: Exception) { false }
+        return try {
+            nativePackRawMetadata(rawBuffer, width, height, dngPath)
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun computeHistogram(yuvBuffer: ByteArray, width: Int, height: Int): IntArray? {
         if (!available) return null
-        return try { nativeComputeHistogram(yuvBuffer, width, height) } catch (_: Exception) { null }
+        return try {
+            nativeComputeHistogram(yuvBuffer, width, height)
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun focusPeakingScore(yuvBuffer: ByteArray, width: Int, height: Int): Float {
         if (!available) return 0f
-        return try { nativeFocusPeakingScore(yuvBuffer, width, height) } catch (_: Exception) { 0f }
+        return try {
+            nativeFocusPeakingScore(yuvBuffer, width, height)
+        } catch (_: Exception) {
+            0f
+        }
     }
 
     fun close() {
         try { denoiseInterpreter?.close() } catch (_: Exception) {}
         try { superResInterpreter?.close() } catch (_: Exception) {}
         try { nnApiDelegate?.close() } catch (_: Exception) {}
-        denoiseInterpreter = null; superResInterpreter = null; nnApiDelegate = null
+        denoiseInterpreter = null
+        superResInterpreter = null
+        nnApiDelegate = null
     }
 
     private external fun nativeProcessBurst(
@@ -255,14 +267,21 @@ class NativeEngine(private val context: Context? = null) {
     ): NativeBurstMetrics?
 
     private external fun nativePackRawMetadata(
-        rawBuffer: ByteArray, width: Int, height: Int, dngPath: String
+        rawBuffer: ByteArray,
+        width: Int,
+        height: Int,
+        dngPath: String
     ): Boolean
 
     private external fun nativeComputeHistogram(
-        yuvBuffer: ByteArray, width: Int, height: Int
+        yuvBuffer: ByteArray,
+        width: Int,
+        height: Int
     ): IntArray?
 
     private external fun nativeFocusPeakingScore(
-        yuvBuffer: ByteArray, width: Int, height: Int
+        yuvBuffer: ByteArray,
+        width: Int,
+        height: Int
     ): Float
 }
